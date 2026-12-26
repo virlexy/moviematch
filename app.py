@@ -34,19 +34,42 @@ DEMO_FILMS = (
     (841081, "Ла-Ла Ленд", 2016, 128, 8.1, ("США",),
      ("мелодрама", "драма", "комедия")),
     (1044906, "Тихое место", 2018, 90, 6.8, ("США",), ("ужасы",)),
+    (5457899, "Дикий робот", 2024, 102, 8.3, ("США", "Япония"),
+     ("семейный", "приключения")),
+    (1395801, "Лука", 2021, 95, 7.8, ("США",), ("семейный", "приключения")),
+    (775278, "Энканто", 2021, 102, 7.5, ("США",), ("семейный", "комедия")),
+    (4370148, "Чебурашка", 2022, 113, 7.7, ("Россия",), ("семейный", "комедия")),
 )
 
 
 def demo_movies(genre, min_rating, year_from, max_minutes, country, movie_count):
-    results = [
-        {"kinopoiskId": film_id, "nameRu": title, "year": year,
-         "filmLength": minutes, "ratingKinopoisk": rating}
-        for film_id, title, year, minutes, rating, countries, genres in DEMO_FILMS
-        if genre in genres and rating >= min_rating and year >= year_from
-        and (max_minutes is None or minutes <= max_minutes)
-        and (country == ANY_COUNTRY or country in countries)
-    ]
-    return results[:movie_count]
+    candidates = []
+    for film_id, title, year, minutes, rating, countries, genres in DEMO_FILMS:
+        if genre not in genres:
+            continue
+        differences = []
+        if country != ANY_COUNTRY and country not in countries:
+            differences.append("страна — " + ", ".join(countries))
+        if year < year_from:
+            differences.append(f"выпущен раньше {year_from} года")
+        if rating < min_rating:
+            differences.append(f"рейтинг ниже {min_rating:g}")
+        if max_minutes is not None and minutes > max_minutes:
+            differences.append(f"дольше лимита на {minutes - max_minutes} мин.")
+        candidates.append({
+            "kinopoiskId": film_id, "nameRu": title, "year": year,
+            "filmLength": minutes, "ratingKinopoisk": rating,
+            "demoDifferences": differences,
+        })
+
+    exact = [film for film in candidates if not film["demoDifferences"]]
+    if exact:
+        return exact[:movie_count]
+    return sorted(candidates, key=lambda film: (
+        len(film["demoDifferences"]),
+        max(0, film["filmLength"] - max_minutes) if max_minutes is not None else 0,
+        -film["ratingKinopoisk"],
+    ))[:movie_count]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -138,6 +161,8 @@ def show_movie(film):
 
     if film.get("filmLength"):
         st.caption(f"Длительность · {film['filmLength']} мин.")
+    if film.get("demoDifferences"):
+        st.caption("Отличия от запроса · " + " · ".join(film["demoDifferences"]))
     if film.get("ratingKinopoiskVoteCount") is not None:
         st.caption(f"Голосов · {film['ratingKinopoiskVoteCount']}")
 
@@ -185,6 +210,7 @@ if submitted:
     genre = "семейный" if company == "С семьёй" else MOODS[mood]
     movies = raw = params = None
     outage = False
+    approximate_demo = False
     try:
         with st.spinner("Запрашиваем фильмы у Кинопоиска…"):
             movies, raw, params, genre = get_movies(*query)
@@ -218,6 +244,7 @@ if submitted:
             st.warning("Кинопоиск временно недоступен. Показываем предыдущую подборку с этими фильтрами.")
         else:
             movies = demo_movies(genre, min_rating, year_from, max_minutes, country, movie_count)
+            approximate_demo = bool(movies and movies[0]["demoDifferences"])
             st.warning("Кинопоиск временно недоступен. Используем небольшой демо-каталог с сохранёнными рейтингами.")
 
     if movies is not None:
@@ -228,8 +255,11 @@ if submitted:
             else:
                 st.warning("Фильмы не найдены. Попробуй ослабить фильтры.")
         else:
-            label = "В демо-каталоге найдено" if outage and raw is None else "Найдено"
-            st.caption(f"{label} {len(movies)} из {movie_count} запрошенных")
+            if approximate_demo:
+                st.info("Точных совпадений в демо-каталоге нет. Ниже ближайшие варианты того же жанра с отмеченными отличиями.")
+            else:
+                label = "В демо-каталоге найдено" if outage and raw is None else "Найдено"
+                st.caption(f"{label} {len(movies)} из {movie_count} запрошенных")
             for offset in range(0, len(movies), 3):
                 row = movies[offset:offset + 3]
                 for column, film in zip(st.columns(3), row):
