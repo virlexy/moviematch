@@ -5,6 +5,8 @@ from pathlib import Path
 import requests
 import streamlit as st
 from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 API_URL = "https://kinopoiskapiunofficial.tech/api/v2.2"
 ANY_COUNTRY = "Любая страна"
@@ -22,6 +24,29 @@ MOODS = {
     "Хочу подумать": "драма",
     "Хочу детектив": "детектив",
 }
+TEMPORARY_STATUSES = (500, 502, 503, 504)
+# Snapshot for the demo when Kinopoisk is unavailable. Each ID links to its source.
+DEMO_FILMS = (
+    (535341, "1+1", 2011, 112, 8.9, ("Франция",), ("комедия", "драма")),
+    (906042, "Приключения Паддингтона 2", 2017, 103, 8.3,
+     ("Великобритания", "Франция"), ("семейный", "приключения", "комедия")),
+    (1188529, "Достать ножи", 2019, 130, 8.2, ("США",), ("детектив", "комедия")),
+    (841081, "Ла-Ла Ленд", 2016, 128, 8.1, ("США",),
+     ("мелодрама", "драма", "комедия")),
+    (1044906, "Тихое место", 2018, 90, 6.8, ("США",), ("ужасы",)),
+)
+
+
+def demo_movies(genre, min_rating, year_from, max_minutes, country, movie_count):
+    results = [
+        {"kinopoiskId": film_id, "nameRu": title, "year": year,
+         "filmLength": minutes, "ratingKinopoisk": rating}
+        for film_id, title, year, minutes, rating, countries, genres in DEMO_FILMS
+        if genre in genres and rating >= min_rating and year >= year_from
+        and (max_minutes is None or minutes <= max_minutes)
+        and (country == ANY_COUNTRY or country in countries)
+    ]
+    return results[:movie_count]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -29,16 +54,22 @@ def get_json(endpoint, params=None):
     load_dotenv(Path(__file__).with_name(".env"))
     key = os.getenv("KINOPOISK_API_KEY", "").strip()
     if not key:
-        raise ValueError("Добавь KINOPOISK_API_KEY в файл .env.")
+        raise ValueError("API-ключ не настроен. Добавь KINOPOISK_API_KEY в Secrets на Streamlit или в локальный .env.")
 
-    response = requests.get(
-        f"{API_URL}/{endpoint}",
-        headers={"X-API-KEY": key, "Accept": "application/json"},
-        params=params,
-        timeout=10,
+    retries = Retry(
+        total=2, allowed_methods={"GET"}, status_forcelist=TEMPORARY_STATUSES,
+        backoff_factor=0.5, respect_retry_after_header=False, raise_on_status=False,
     )
-    response.raise_for_status()
-    return response.json()
+    with requests.Session() as session:
+        session.mount("https://", HTTPAdapter(max_retries=retries))
+        response = session.get(
+            f"{API_URL}/{endpoint}",
+            headers={"X-API-KEY": key, "Accept": "application/json"},
+            params=params,
+            timeout=(3, 5),
+        )
+        response.raise_for_status()
+        return response.json()
 
 
 def get_movies(
@@ -149,48 +180,71 @@ with st.form("filters"):
     submitted = st.form_submit_button("Подобрать фильмы", type="primary")
 
 if submitted:
+    max_minutes = None if runtime == "Без ограничения" else int(runtime.split()[0])
+    query = (mood, company, min_rating, year_from, max_minutes, country, movie_count)
+    genre = "семейный" if company == "С семьёй" else MOODS[mood]
+    movies = raw = params = None
+    outage = False
     try:
-        max_minutes = None if runtime == "Без ограничения" else int(runtime.split()[0])
         with st.spinner("Запрашиваем фильмы у Кинопоиска…"):
-            movies, raw, params, genre = get_movies(
-                mood, company, min_rating, year_from, max_minutes, country, movie_count
-            )
+            movies, raw, params, genre = get_movies(*query)
+        st.session_state["last_live_result"] = (query, movies, raw, params)
     except requests.HTTPError as error:
         status = error.response.status_code
         messages = {
-            401: "Проверь API-ключ в файле .env.",
+            401: "Проверь API-ключ в Secrets на Streamlit или в локальном .env.",
             402: "Проверь доступную квоту запросов в личном кабинете.",
             429: "Слишком много запросов. Повтори попытку позже.",
         }
-        st.error(f"HTTP {status}. {messages.get(status, 'Ошибка API.')}")
+        if status in TEMPORARY_STATUSES:
+            outage = True
+        else:
+            st.error(f"HTTP {status}. {messages.get(status, 'Ошибка API.')}")
     except requests.exceptions.JSONDecodeError:
         st.error("API вернул ответ, который не удалось прочитать как JSON.")
+    except (requests.ConnectionError, requests.Timeout):
+        outage = True
     except requests.RequestException:
         st.error("Не удалось подключиться к API. Проверь интернет и повтори запрос.")
     except ValueError as error:
         st.error(str(error))
     except (KeyError, TypeError):
         st.error("API вернул данные в неожиданном формате.")
-    else:
+
+    if outage:
+        previous = st.session_state.get("last_live_result")
+        if previous is not None and previous[0] == query:
+            _, movies, raw, params = previous
+            st.warning("Кинопоиск временно недоступен. Показываем предыдущую подборку с этими фильтрами.")
+        else:
+            movies = demo_movies(genre, min_rating, year_from, max_minutes, country, movie_count)
+            st.warning("Кинопоиск временно недоступен. Используем небольшой демо-каталог с сохранёнными рейтингами.")
+
+    if movies is not None:
         st.caption(f"Жанр подборки · {genre}")
         if not movies:
-            st.warning("Фильмы не найдены. Попробуй ослабить фильтры.")
+            if outage and raw is None:
+                st.info("В демо-каталоге нет фильмов с такими фильтрами. Измени фильтры или повтори запрос позже.")
+            else:
+                st.warning("Фильмы не найдены. Попробуй ослабить фильтры.")
         else:
-            st.caption(f"Найдено {len(movies)} из {movie_count} запрошенных")
+            label = "В демо-каталоге найдено" if outage and raw is None else "Найдено"
+            st.caption(f"{label} {len(movies)} из {movie_count} запрошенных")
             for offset in range(0, len(movies), 3):
                 row = movies[offset:offset + 3]
                 for column, film in zip(st.columns(3), row):
                     with column:
                         show_movie(film)
 
-        with st.expander("Параметры запроса и сырой JSON"):
-            st.write("Параметры запроса")
-            st.json(params, expanded=False)
-            st.write("Ответ со списком кандидатов")
-            st.json(raw, expanded=False)
-            if movies:
-                st.write("Подробный ответ по первому фильму")
-                st.json(movies[0], expanded=False)
+        if raw is not None:
+            with st.expander("Параметры запроса и сырой JSON"):
+                st.write("Параметры запроса")
+                st.json(params, expanded=False)
+                st.write("Ответ со списком кандидатов")
+                st.json(raw, expanded=False)
+                if movies:
+                    st.write("Подробный ответ по первому фильму")
+                    st.json(movies[0], expanded=False)
 
 st.divider()
 st.caption("Источник данных · Kinopoisk Unofficial API")
